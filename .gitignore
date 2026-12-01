@@ -23,8 +23,15 @@ wheels/
 .installed.cfg
 *.egg
 
-# Streamlit
+# Streamlit & Secrets
+secrets.toml
+**/secrets.toml
 .streamlit/secrets.toml
+.env
+.env.*
+!.env.example
+*.key
+*.pem
 
 # IDE & OS
 .vscode/

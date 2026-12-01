@@ -1,2 +1,2 @@
 [client]
-showErrorDetails = "full"
+showErrorDetails = "none"
