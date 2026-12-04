@@ -2,12 +2,17 @@
 
 import html
 import json
+import os
 import re
+import tempfile
 import time
-from typing import Any, MutableMapping, Optional, Tuple
+from typing import Any, Iterator, MutableMapping, Optional, Tuple
 
 # ── Resource & Security Limits ────────────────────────────────────────────────
-MAX_PDF_BYTES = 15 * 1024 * 1024  # 15 MB
+MAX_UPLOAD_SIZE_MB = 200
+MAX_UPLOAD_SIZE_BYTES = MAX_UPLOAD_SIZE_MB * 1024 * 1024
+MAX_PDF_BYTES = MAX_UPLOAD_SIZE_BYTES
+UPLOAD_STREAM_CHUNK_BYTES = 4 * 1024 * 1024
 MAX_PDF_PAGES = 100
 MAX_PDF_CHUNKS = 500
 MAX_AUDIO_INPUT_CHARS = 12000
@@ -97,24 +102,119 @@ def build_mermaid_html(code: str) -> str:
     )
 
 
-# ── PDF Upload Validation ─────────────────────────────────────────────────────
-def validate_pdf_bytes(raw_bytes: bytes, max_bytes: int = MAX_PDF_BYTES) -> None:
-    """Validate uploaded bytes before writing to disk or parsing."""
-    if not raw_bytes:
+# ── PDF Upload Validation & Streaming ─────────────────────────────────────────
+def format_file_size(num_bytes: int) -> str:
+    """Format byte counts into readable B/KB/MB units."""
+    if num_bytes < 1024:
+        return f"{num_bytes} bytes"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+def _validate_pdf_size(size_bytes: int, max_bytes: int = MAX_UPLOAD_SIZE_BYTES) -> None:
+    """Validate uploaded PDF byte length against max_bytes (accepts exact max_bytes)."""
+    if size_bytes <= 0:
         raise ValueError("Uploaded file is empty.")
-    if len(raw_bytes) > max_bytes:
-        mb = max_bytes / (1024 * 1024)
-        raise ValueError(f"PDF exceeds the {mb:.0f} MB upload limit.")
-    if not raw_bytes.startswith(b"%PDF-"):
+    if size_bytes > max_bytes:
+        max_mb = max_bytes / (1024 * 1024)
+        actual_mb = size_bytes / (1024 * 1024)
+        if actual_mb - max_mb < 0.05:
+            actual_desc = f"{size_bytes:,} bytes ({actual_mb:.6f} MB)"
+        else:
+            actual_desc = format_file_size(size_bytes)
+        raise ValueError(
+            f"PDF size ({actual_desc}) exceeds the {max_mb:.0f} MB upload limit. "
+            "Please upload a smaller file."
+        )
+
+
+def validate_pdf_header(header_bytes: bytes, filename: Optional[str] = None) -> None:
+    """Validate PDF filename extension (if given) and %PDF- magic header."""
+    if filename is not None and str(filename).strip() and not str(filename).strip().lower().endswith(".pdf"):
+        raise ValueError("Invalid file type: please upload a PDF (.pdf) file.")
+    if not header_bytes:
+        raise ValueError("Uploaded file is empty.")
+    if not header_bytes.startswith(b"%PDF-"):
         raise ValueError("Invalid file format: file does not have a valid %PDF- header.")
 
 
-def inspect_pdf_file(path: str, max_pages: int = MAX_PDF_PAGES) -> int:
-    """Validate PDF structure, encryption status, and page count via pypdf."""
+def validate_pdf_bytes(
+    raw_bytes: bytes,
+    max_bytes: int = MAX_UPLOAD_SIZE_BYTES,
+    filename: Optional[str] = None,
+) -> None:
+    """Validate uploaded bytes before writing to disk or parsing."""
+    validate_pdf_header(raw_bytes[:5] if raw_bytes else b"", filename=filename)
+    _validate_pdf_size(len(raw_bytes), max_bytes=max_bytes)
+
+
+def validate_uploaded_pdf_precheck(
+    uploaded_file: Any,
+    max_bytes: int = MAX_UPLOAD_SIZE_BYTES,
+) -> None:
+    """Validate file type, %PDF- header, and reported size without buffering the full upload."""
+    filename = getattr(uploaded_file, "name", None)
+    reported_size = getattr(uploaded_file, "size", None)
+    if hasattr(uploaded_file, "read"):
+        if hasattr(uploaded_file, "seek"):
+            uploaded_file.seek(0)
+        head = uploaded_file.read(5)
+        if hasattr(uploaded_file, "seek"):
+            uploaded_file.seek(0)
+        validate_pdf_header(head, filename=filename)
+    elif filename is not None and str(filename).strip() and not str(filename).strip().lower().endswith(".pdf"):
+        raise ValueError("Invalid file type: please upload a PDF (.pdf) file.")
+
+    if reported_size is not None:
+        _validate_pdf_size(int(reported_size), max_bytes=max_bytes)
+
+
+def stream_pdf_upload_to_temp(
+    uploaded_file: Any,
+    max_bytes: int = MAX_UPLOAD_SIZE_BYTES,
+    chunk_bytes: int = UPLOAD_STREAM_CHUNK_BYTES,
+) -> Tuple[str, int]:
+    """Stream an uploaded PDF file to a temporary file while validating header and size."""
+    validate_uploaded_pdf_precheck(uploaded_file, max_bytes=max_bytes)
+
+    if hasattr(uploaded_file, "seek"):
+        uploaded_file.seek(0)
+
+    tmp_path = None
+    total_bytes = 0
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            tmp_path = tmp.name
+            while True:
+                chunk = uploaded_file.read(chunk_bytes)
+                if not chunk:
+                    break
+                if total_bytes == 0:
+                    validate_pdf_header(chunk[:5], filename=getattr(uploaded_file, "name", None))
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    reported = getattr(uploaded_file, "size", None)
+                    err_size = int(reported) if reported and int(reported) > total_bytes else total_bytes
+                    _validate_pdf_size(err_size, max_bytes=max_bytes)
+                tmp.write(chunk)
+        _validate_pdf_size(total_bytes, max_bytes=max_bytes)
+        return tmp_path, total_bytes
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _open_and_validate_pdf_reader(fh: Any, max_pages: int = MAX_PDF_PAGES) -> Tuple[Any, int]:
+    """Open PdfReader on an open binary stream and validate structure, encryption, and page count."""
     from pypdf import PdfReader
 
     try:
-        reader = PdfReader(path, strict=False)
+        reader = PdfReader(fh, strict=False)
     except Exception as exc:
         raise ValueError("Could not read PDF: the file appears corrupted or malformed.") from exc
 
@@ -133,7 +233,26 @@ def inspect_pdf_file(path: str, max_pages: int = MAX_PDF_PAGES) -> int:
             f"PDF has {page_count} pages, exceeding the {max_pages}-page limit. "
             "Please upload a smaller document or split it into parts."
         )
-    return page_count
+    return reader, page_count
+
+
+def inspect_pdf_file(path: str, max_pages: int = MAX_PDF_PAGES) -> int:
+    """Validate PDF structure, encryption status, and page count via pypdf."""
+    with open(path, "rb") as fh:
+        _, page_count = _open_and_validate_pdf_reader(fh, max_pages=max_pages)
+        return page_count
+
+
+def iter_pdf_pages(path: str, max_pages: int = MAX_PDF_PAGES) -> Iterator[Tuple[int, int, str]]:
+    """Validate and yield (page_index, page_count, extracted_text) one page at a time."""
+    with open(path, "rb") as fh:
+        reader, page_count = _open_and_validate_pdf_reader(fh, max_pages=max_pages)
+        for page_index, page in enumerate(reader.pages):
+            try:
+                page_text = (page.extract_text() or "").strip()
+            except Exception as exc:
+                raise ValueError(f"Could not extract text from PDF page {page_index + 1}.") from exc
+            yield page_index, page_count, page_text
 
 
 # ── Prompt Injection Hardening ────────────────────────────────────────────────

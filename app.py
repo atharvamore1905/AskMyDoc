@@ -1,7 +1,7 @@
 import streamlit as st
-import tempfile, os, io, re, torch, json, requests, logging
+import gc, tempfile, os, io, re, torch, json, requests, logging
 # Transformers is lazily imported inside load_llm() to avoid module-level startup crashes
-from langchain_community.document_loaders import PyPDFLoader
+from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
@@ -18,18 +18,22 @@ from security_utils import (
     LOCAL_LLM_NAME,
     LOCAL_LLM_REVISION,
     MAX_AUDIO_INPUT_CHARS,
-    MAX_PDF_BYTES,
     MAX_PDF_CHUNKS,
     MAX_PDF_PAGES,
+    MAX_UPLOAD_SIZE_BYTES,
+    MAX_UPLOAD_SIZE_MB,
     build_mermaid_html,
     check_rate_limit,
     esc,
     format_safe_html_text,
     frame_untrusted_context,
-    inspect_pdf_file,
+    iter_pdf_pages,
     sanitize_error_status,
-    validate_pdf_bytes,
+    stream_pdf_upload_to_temp,
+    validate_uploaded_pdf_precheck,
 )
+
+EMBEDDING_BATCH_SIZE = 64
 
 logger = logging.getLogger("askmydoc")
 
@@ -1129,56 +1133,82 @@ with st.sidebar:
     st.markdown("<span class='sidebar-label'>Upload PDF</span>", unsafe_allow_html=True)
     uploaded = st.file_uploader("Upload PDF document", type=["pdf"], label_visibility="collapsed")
     st.caption(
-        "Max 15 MB · 100 pages · 500 chunks. "
-        "Note: text/audio may be processed via Groq and Google translation/speech APIs; avoid confidential files."
+        f"PDF files · Up to {MAX_UPLOAD_SIZE_MB} MB per file  \n"
+        f"Maximum {MAX_PDF_PAGES} pages · {MAX_PDF_CHUNKS} chunks\n\n"
+        "Text and audio may be processed through Groq and Google translation/speech APIs. "
+        "Avoid uploading confidential files."
     )
 
     if uploaded is not None and st.session_state.vectorstore is None:
         upload_sig = f"{uploaded.name}:{uploaded.size}"
         if st.session_state.get("_rejected_upload_sig") == upload_sig:
-            pass
-        elif uploaded.size > MAX_PDF_BYTES:
-            st.session_state["_rejected_upload_sig"] = upload_sig
-            st.error("PDF exceeds the 15 MB upload limit. Please upload a smaller file.")
+            rejected_msg = st.session_state.get("_rejected_upload_msg")
+            if rejected_msg:
+                st.error(rejected_msg)
         else:
-            allowed, limit_msg = check_rate_limit(st.session_state, "upload")
-            if not allowed:
-                st.warning(limit_msg)
-            else:
-                path = None
-                try:
-                    with st.spinner("Indexing…"):
-                        raw_bytes = uploaded.read()
-                        validate_pdf_bytes(raw_bytes, MAX_PDF_BYTES)
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-                            tmp.write(raw_bytes)
-                            path = tmp.name
+            path = None
+            progress_bar = None
+            try:
+                validate_uploaded_pdf_precheck(uploaded, MAX_UPLOAD_SIZE_BYTES)
+                allowed, limit_msg = check_rate_limit(st.session_state, "upload")
+                if not allowed:
+                    st.warning(limit_msg)
+                else:
+                    progress_bar = st.progress(0, text="Validating uploaded PDF…")
+                    with st.spinner("Indexing PDF…"):
+                        path, _ = stream_pdf_upload_to_temp(uploaded, MAX_UPLOAD_SIZE_BYTES)
+                        splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
+                        source_name = os.path.basename(getattr(uploaded, "name", "") or "uploaded.pdf")
+                        chunks = []
+                        full_text_parts = []
+                        total_chunks = 0
 
-                        inspect_pdf_file(path, MAX_PDF_PAGES)
-                        docs = PyPDFLoader(path).load()
-                        full_text = "\n\n".join(d.page_content for d in docs if d.page_content)
+                        for page_idx, total_pages, page_text in iter_pdf_pages(path, MAX_PDF_PAGES):
+                            if page_text:
+                                full_text_parts.append(page_text)
+                                page_docs = splitter.split_documents(
+                                    [Document(page_content=page_text, metadata={"source": source_name, "page": page_idx})]
+                                )
+                                total_chunks += len(page_docs)
+                                remaining = MAX_PDF_CHUNKS - len(chunks)
+                                if remaining > 0:
+                                    chunks.extend(page_docs[:remaining])
+                            pct = int(((page_idx + 1) / total_pages) * 50)
+                            progress_bar.progress(pct, text=f"Extracting page {page_idx + 1} of {total_pages}…")
+
+                        full_text = "\n\n".join(full_text_parts)
+                        del full_text_parts
                         if not full_text.strip():
                             raise ValueError(
                                 "No readable text found in this PDF. Scanned or image-only PDFs are not supported."
                             )
-
-                        chunks = RecursiveCharacterTextSplitter(
-                            chunk_size=500, chunk_overlap=50
-                        ).split_documents(docs)
                         if not chunks:
                             raise ValueError("Could not extract any text chunks from this PDF.")
 
-                        if len(chunks) > MAX_PDF_CHUNKS:
-                            total_chunks = len(chunks)
-                            chunks = chunks[:MAX_PDF_CHUNKS]
+                        if total_chunks > MAX_PDF_CHUNKS:
                             st.warning(
-                                f"Document produced {total_chunks} chunks; indexed the first "
-                                f"{MAX_PDF_CHUNKS} chunks to stay within memory limits."
+                                f"Document produced {total_chunks} chunks, exceeding the {MAX_PDF_CHUNKS}-chunk limit; "
+                                f"indexed the first {MAX_PDF_CHUNKS} chunks to stay within memory limits."
+                            )
+
+                        embeddings = load_embeddings()
+                        vectorstore = None
+                        total_batches = max(1, (len(chunks) + EMBEDDING_BATCH_SIZE - 1) // EMBEDDING_BATCH_SIZE)
+                        for batch_idx, start in enumerate(range(0, len(chunks), EMBEDDING_BATCH_SIZE), start=1):
+                            batch = chunks[start:start + EMBEDDING_BATCH_SIZE]
+                            if vectorstore is None:
+                                vectorstore = FAISS.from_documents(batch, embeddings)
+                            else:
+                                vectorstore.add_documents(batch)
+                            pct = 50 + int((batch_idx / total_batches) * 50)
+                            progress_bar.progress(
+                                min(100, pct),
+                                text=f"Generating embeddings (batch {batch_idx} of {total_batches})…",
                             )
 
                         st.session_state.full_text = full_text
                         st.session_state.chunks = chunks
-                        st.session_state.vectorstore = FAISS.from_documents(chunks, load_embeddings())
+                        st.session_state.vectorstore = vectorstore
                         for k in ["summary_bullets", "quiz_items", "chat_history"]:
                             st.session_state[k] = []
                         for k in ["flowchart_code", "voice_question"]:
@@ -1187,27 +1217,41 @@ with st.sidebar:
                         st.session_state.notes_level = None
                         st.session_state.notes_data = None
                         st.session_state["_rejected_upload_sig"] = None
+                        st.session_state["_rejected_upload_msg"] = None
                     st.success("✓ Ready!")
-                except ValueError as exc:
-                    st.session_state["_rejected_upload_sig"] = upload_sig
-                    st.error(str(exc))
-                except Exception as exc:
-                    logger.warning("PDF indexing failed (%s)", type(exc).__name__)
-                    st.session_state["_rejected_upload_sig"] = upload_sig
-                    st.error("Could not process this PDF. Please verify the file is valid and unencrypted.")
-                finally:
-                    if path and os.path.exists(path):
-                        try:
-                            os.unlink(path)
-                        except OSError:
-                            pass
+            except ValueError as exc:
+                err_msg = str(exc)
+                st.session_state["_rejected_upload_sig"] = upload_sig
+                st.session_state["_rejected_upload_msg"] = err_msg
+                st.error(err_msg)
+            except Exception as exc:
+                logger.warning("PDF indexing failed (%s)", type(exc).__name__)
+                err_msg = "Could not process this PDF. Please verify the file is valid and unencrypted."
+                st.session_state["_rejected_upload_sig"] = upload_sig
+                st.session_state["_rejected_upload_msg"] = err_msg
+                st.error(err_msg)
+            finally:
+                if progress_bar is not None:
+                    try:
+                        progress_bar.empty()
+                    except Exception:
+                        pass
+                if path and os.path.exists(path):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                gc.collect()
 
     elif uploaded is None and (
-        st.session_state.vectorstore is not None or st.session_state.get("_rejected_upload_sig")
+        st.session_state.vectorstore is not None
+        or st.session_state.get("_rejected_upload_sig")
+        or st.session_state.get("_rejected_upload_msg")
     ):
         for k, v in DEFAULTS.items():
             st.session_state[k] = v
         st.session_state["_rejected_upload_sig"] = None
+        st.session_state["_rejected_upload_msg"] = None
 
     if st.session_state.vectorstore:
         pages = len(set(c.metadata.get("page", 0) for c in st.session_state.chunks))

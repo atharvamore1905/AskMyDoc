@@ -29,5 +29,5 @@ AskMyDoc is a Retrieval-Augmented Generation (RAG) Streamlit application for int
 
 ## Privacy & Limits Notice
 
-- Uploaded PDFs are limited to **15 MB**, **100 pages**, and **500 chunks** per document.
+- Uploaded PDFs are limited to **200 MB**, **100 pages**, and **500 chunks** per document.
 - When you use Notes, Quiz, Translation, Text-to-Speech, or Voice Transcription features, extracted text or audio may be sent to external third-party APIs (Groq, Google Translate, Google TTS, and Google Web Speech). Do not upload confidential or sensitive personal documents.

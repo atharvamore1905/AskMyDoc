@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch  # Ensure torch is initialized once before patch.dict(sys.modules) tests
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
@@ -72,12 +73,86 @@ def _make_pdf_bytes(pages_text: list[str], encrypt_pw: str | None = None) -> byt
 
 
 # ── Phase 2A: PDF Upload & Temp-File Security Tests ───────────────────────────
+class _ChunkedPdfStream:
+    """Memory-light file-like stream of exact size starting with valid PDF bytes."""
+
+    def __init__(self, prefix: bytes, total_size: int, name: str = "boundary.pdf"):
+        assert total_size >= len(prefix)
+        self.name = name
+        self.size = total_size
+        self._prefix = prefix
+        self._pos = 0
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence == 0:
+            self._pos = max(0, min(self.size, offset))
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        if self._pos >= self.size:
+            return b""
+        remaining = self.size - self._pos
+        to_read = remaining if size is None or size < 0 else min(size, remaining)
+        out = bytearray()
+        if self._pos < len(self._prefix):
+            take = min(to_read, len(self._prefix) - self._pos)
+            out.extend(self._prefix[self._pos:self._pos + take])
+            self._pos += take
+            to_read -= take
+        if to_read > 0:
+            out.extend(b" " * to_read)
+            self._pos += to_read
+        return bytes(out)
+
+
+def _make_padded_pdf_bytes(pages_text: list[str], target_min_bytes: int) -> bytes:
+    """Create a valid pypdf PDF of at least target_min_bytes using a harmless metadata blob."""
+    writer = PdfWriter()
+    base = _make_pdf_bytes(pages_text)
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(base))
+    for p in reader.pages:
+        writer.add_page(p)
+    pad_len = max(0, target_min_bytes - len(base))
+    if pad_len:
+        writer.add_metadata({"/AskMyDocPad": "A" * pad_len})
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
 def test_validate_pdf_bytes_rejects_empty_oversized_and_renamed_non_pdf():
+    assert su.MAX_UPLOAD_SIZE_MB == 200
+    assert su.MAX_UPLOAD_SIZE_BYTES == 200 * 1024 * 1024
+    assert su.MAX_PDF_BYTES == su.MAX_UPLOAD_SIZE_BYTES
+
     with pytest.raises(ValueError, match="empty"):
         su.validate_pdf_bytes(b"")
 
-    with pytest.raises(ValueError, match="15 MB"):
-        su.validate_pdf_bytes(b"%PDF-1.4" + b"0" * (su.MAX_PDF_BYTES + 1))
+    # Oversized valid PDF (> 200 MB) fails with readable actual + max limit
+    oversized_stream = _ChunkedPdfStream(b"%PDF-1.4\n", su.MAX_UPLOAD_SIZE_BYTES + 1, name="over.pdf")
+    with pytest.raises(ValueError, match=r"exceeds the 200 MB upload limit"):
+        su.stream_pdf_upload_to_temp(oversized_stream)
+
+    # Exact 200 MB stream succeeds and temp file cleans up
+    exact_prefix = _make_pdf_bytes(["Exact boundary test"])
+    exact_stream = _ChunkedPdfStream(exact_prefix, su.MAX_UPLOAD_SIZE_BYTES, name="exact_200mb.pdf")
+    tmp_path, streamed_len = su.stream_pdf_upload_to_temp(exact_stream)
+    try:
+        assert streamed_len == su.MAX_UPLOAD_SIZE_BYTES
+        assert os.path.exists(tmp_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+    # File type / header validated independently of size (even when > 200 MB)
+    huge_exe = _ChunkedPdfStream(b"MZ\x90\x00NotAPdf", su.MAX_UPLOAD_SIZE_BYTES + 1024, name="fake.pdf")
+    with pytest.raises(ValueError, match="%PDF-"):
+        su.validate_uploaded_pdf_precheck(huge_exe)
+
+    with pytest.raises(ValueError, match="PDF \\(\\.pdf\\)"):
+        su.validate_pdf_bytes(b"%PDF-1.4\n", filename="malware.exe")
 
     with pytest.raises(ValueError, match="%PDF-"):
         su.validate_pdf_bytes(b"MZ\x90\x00This is an EXE disguised as PDF")
@@ -86,6 +161,15 @@ def test_validate_pdf_bytes_rejects_empty_oversized_and_renamed_non_pdf():
         su.validate_pdf_bytes(b"<html><script>alert(1)</script></html>")
 
     su.validate_pdf_bytes(_make_pdf_bytes(["Hello PDF"]))
+
+
+def test_streamlit_config_matches_200_mb_upload_limit():
+    import tomllib
+
+    cfg_path = REPO_ROOT / ".streamlit" / "config.toml"
+    cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    assert cfg["client"]["showErrorDetails"] == "none"
+    assert cfg["server"]["maxUploadSize"] == su.MAX_UPLOAD_SIZE_MB == 200
 
 
 def test_inspect_pdf_file_rejects_malformed_encrypted_and_over_page_limit():
@@ -130,6 +214,121 @@ def test_inspect_pdf_file_rejects_malformed_encrypted_and_over_page_limit():
         assert su.inspect_pdf_file(ok_path) == 2
     finally:
         os.unlink(ok_path)
+
+
+def test_upload_pipeline_end_to_end_cases_and_ui_consistency():
+    """Validate small, >15 MB, >200 MB, >100 pages, >500 chunks, corrupt, and image-only PDFs through app.py."""
+    import importlib
+
+    def run_app_with_upload(uploaded_obj):
+        fake_st = MagicMock()
+        fake_st.session_state = AttrDict({"audio_lang": "English"})
+        fake_st.cache_resource = lambda **kw: (lambda fn: fn)
+        fake_st.sidebar.__enter__ = MagicMock(return_value=fake_st)
+        fake_st.sidebar.__exit__ = MagicMock(return_value=False)
+        fake_st.spinner.return_value.__enter__ = MagicMock(return_value=None)
+        fake_st.spinner.return_value.__exit__ = MagicMock(return_value=False)
+        fake_st.file_uploader.return_value = uploaded_obj
+        fake_st.button.return_value = False
+        fake_st.columns.side_effect = lambda spec: [MagicMock() for _ in range(spec if isinstance(spec, int) else len(spec))]
+        fake_st.tabs.side_effect = lambda labels: [MagicMock() for _ in labels]
+
+        captions = []
+        errors = []
+        warnings = []
+        successes = []
+        fake_st.caption.side_effect = lambda msg, **kw: captions.append(msg)
+        fake_st.error.side_effect = lambda msg, **kw: errors.append(msg)
+        fake_st.warning.side_effect = lambda msg, **kw: warnings.append(msg)
+        fake_st.success.side_effect = lambda msg, **kw: successes.append(msg)
+
+        fake_st.components.v1.declare_component.return_value = MagicMock(return_value=None)
+        fake_ar = MagicMock(audio_recorder=MagicMock(return_value=None))
+
+        with patch.dict(
+            sys.modules,
+            {
+                "streamlit": fake_st,
+                "streamlit.components.v1": fake_st.components.v1,
+                "audio_recorder_streamlit": fake_ar,
+            },
+        ):
+            if "app_upload_test" in sys.modules:
+                del sys.modules["app_upload_test"]
+            spec = importlib.util.spec_from_file_location("app_upload_test", str(REPO_ROOT / "app.py"))
+            mod = importlib.util.module_from_spec(spec)
+            with patch("langchain_huggingface.HuggingFaceEmbeddings", lambda **kw: DeterministicEmbeddings()):
+                spec.loader.exec_module(mod)
+        return fake_st.session_state, captions, errors, warnings, successes
+
+    class MemoryUpload(io.BytesIO):
+        def __init__(self, data: bytes, name: str = "doc.pdf"):
+            super().__init__(data)
+            self.name = name
+            self.size = len(data)
+
+    # 1. Small PDF (< 15 MB) + UI caption consistency
+    small_pdf = _make_pdf_bytes(["Backpropagation trains neural networks."])
+    st_small, captions, errors, warnings, successes = run_app_with_upload(MemoryUpload(small_pdf, "small.pdf"))
+    assert errors == []
+    assert any("Ready" in s for s in successes)
+    assert st_small.vectorstore is not None
+    assert len(st_small.chunks) == 1
+    assert any("200 MB" in c and "100 pages" in c and "500 chunks" in c and "15 MB" not in c for c in captions)
+
+    # 2. PDF > 15 MB and < 200 MB (16 MB valid PDF)
+    large_16mb_pdf = _make_padded_pdf_bytes(
+        ["Large PDF page one explains deep learning.", "Large PDF page two explains FAISS indexing."],
+        target_min_bytes=16 * 1024 * 1024,
+    )
+    assert len(large_16mb_pdf) > 15 * 1024 * 1024
+    assert len(large_16mb_pdf) < su.MAX_UPLOAD_SIZE_BYTES
+    st_16mb, _, errors_16, warnings_16, successes_16 = run_app_with_upload(MemoryUpload(large_16mb_pdf, "large_16mb.pdf"))
+    assert errors_16 == []
+    assert warnings_16 == []
+    assert any("Ready" in s for s in successes_16)
+    assert st_16mb.vectorstore is not None
+    assert len(st_16mb.chunks) == 2
+
+    # 3. Over 200 MB rejected with actual size and 200 MB limit
+    over_200 = _ChunkedPdfStream(b"%PDF-1.4\n", 205 * 1024 * 1024, name="too_big.pdf")
+    st_over, _, errors_over, _, _ = run_app_with_upload(over_200)
+    assert st_over.get("vectorstore") is None
+    assert len(errors_over) == 1
+    assert "205.0 MB" in errors_over[0] and "200 MB" in errors_over[0]
+
+    # 4. Over 100 pages rejected clearly
+    over_pages_pdf = _make_pdf_bytes(["Sample text"] * (su.MAX_PDF_PAGES + 1))
+    st_pages, _, errors_pages, _, _ = run_app_with_upload(MemoryUpload(over_pages_pdf, "101_pages.pdf"))
+    assert st_pages.get("vectorstore") is None
+    assert any("100-page limit" in e for e in errors_pages)
+
+    # 5. Over 500 chunks warns explicitly and indexes 500 chunks
+    long_page = " ".join(f"Token{i} explains machine learning architecture." for i in range(6000))
+    over_chunks_pdf = _make_pdf_bytes([long_page, long_page])
+    st_chunks, _, errors_chunks, warnings_chunks, successes_chunks = run_app_with_upload(
+        MemoryUpload(over_chunks_pdf, "many_chunks.pdf")
+    )
+    assert errors_chunks == []
+    assert any("500-chunk limit" in w for w in warnings_chunks)
+    assert len(st_chunks.chunks) == su.MAX_PDF_CHUNKS
+    assert st_chunks.vectorstore is not None
+    assert any("Ready" in s for s in successes_chunks)
+
+    # 6. Corrupted PDF rejected cleanly
+    st_bad, _, errors_bad, _, _ = run_app_with_upload(MemoryUpload(b"%PDF-1.7\nbroken-xref", "corrupt.pdf"))
+    assert st_bad.get("vectorstore") is None
+    assert any("corrupted" in e.lower() or "malformed" in e.lower() for e in errors_bad)
+
+    # 7. Empty file & image-only / no-extractable-text PDF rejected cleanly
+    st_empty, _, errors_empty, _, _ = run_app_with_upload(MemoryUpload(b"", "empty.pdf"))
+    assert st_empty.get("vectorstore") is None
+    assert any("empty" in e.lower() for e in errors_empty)
+
+    blank_pdf = _make_pdf_bytes(["", ""])
+    st_blank, _, errors_blank, _, _ = run_app_with_upload(MemoryUpload(blank_pdf, "scanned.pdf"))
+    assert st_blank.get("vectorstore") is None
+    assert any("no readable text" in e.lower() for e in errors_blank)
 
 
 # ── Phase 2B: Session Rate Limiting Tests ─────────────────────────────────────
@@ -205,6 +404,7 @@ def test_app_end_to_end_with_mocked_external_services(monkeypatch):
     at.run()
     assert not at.exception
     assert any("AskMyDoc" in m.value for m in at.markdown)
+    assert any("200 MB" in c.value and "100 pages" in c.value and "500 chunks" in c.value and "15 MB" not in c.value for c in at.sidebar.caption)
 
     # Also directly verify FAISS retrieval, PyPDFLoader, and mocked Groq/TTS/STT/FLAN-T5 workflows
     pdf_bytes = _make_pdf_bytes([
