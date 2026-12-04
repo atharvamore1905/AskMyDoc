@@ -1134,9 +1134,7 @@ with st.sidebar:
     uploaded = st.file_uploader("Upload PDF document", type=["pdf"], label_visibility="collapsed")
     st.caption(
         f"PDF files · Up to {MAX_UPLOAD_SIZE_MB} MB per file  \n"
-        f"Maximum {MAX_PDF_PAGES} pages · {MAX_PDF_CHUNKS} chunks\n\n"
-        "Text and audio may be processed through Groq and Google translation/speech APIs. "
-        "Avoid uploading confidential files."
+        f"Maximum {MAX_PDF_PAGES} pages · {MAX_PDF_CHUNKS} chunks"
     )
 
     if uploaded is not None and st.session_state.vectorstore is None:
